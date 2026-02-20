@@ -124,13 +124,13 @@ pub const VirtualMachine = struct {
     };
 
     inline fn dispatch(self: *VirtualMachine, next_ip: usize, code: []Rr) WasmError!void {
-        const next_instr = code[next_ip];
+        const next_instr = @intFromEnum(code[next_ip]);
 
         if (builtin.zig_backend == .stage2_x86_64) {
             @compileError("zware currently requires the LLVM backend for `.always_tail`. See https://github.com/ziglang/zig/issues/24044");
         }
 
-        return @call(.always_tail, lookup[@intFromEnum(next_instr)], .{ self, next_ip, code });
+        return @call(.always_tail, lookup[next_instr], .{ self, next_ip, code });
     }
 
     pub const REF_NULL: u64 = 0xFFFF_FFFF_FFFF_FFFF;
@@ -2511,9 +2511,10 @@ pub const VirtualMachine = struct {
         const label = self.peekNthLabel(target);
         const n = label.return_arity;
 
-        var i: usize = 0;
-        while (i < n) : (i += 1) {
-            self.op_stack[label.op_stack_len + i] = self.op_stack[self.op_ptr - n + i];
+        if (n != 0) {
+            const dst = self.op_stack[label.op_stack_len .. label.op_stack_len + n];
+            const src = self.op_stack[self.op_ptr - n .. self.op_ptr];
+            mem.copyForwards(u64, dst, src);
         }
 
         self.op_ptr = label.op_stack_len + n;
@@ -2525,17 +2526,9 @@ pub const VirtualMachine = struct {
     pub fn pushOperand(self: *VirtualMachine, comptime T: type, value: T) !void {
         if (self.op_ptr == self.op_stack.len) return error.OperandStackOverflow;
 
-        self.op_ptr += 1;
-
-        self.op_stack[self.op_ptr - 1] = switch (T) {
-            i32 => @as(u32, @bitCast(value)),
-            i64 => @as(u64, @bitCast(value)),
-            f32 => @as(u32, @bitCast(value)),
-            f64 => @as(u64, @bitCast(value)),
-            u32 => @as(u64, value),
-            u64 => value,
-            else => |t| @compileError("Unsupported operand type: " ++ @typeName(t)),
-        };
+        const idx = self.op_ptr;
+        self.op_ptr = idx + 1;
+        self.op_stack[idx] = encodeOperand(T, value);
     }
 
     pub fn checkStackSpace(self: *VirtualMachine, n: usize) !void {
@@ -2543,9 +2536,38 @@ pub const VirtualMachine = struct {
     }
 
     pub fn pushOperandNoCheck(self: *VirtualMachine, comptime T: type, value: T) void {
-        self.op_ptr += 1;
+        @setRuntimeSafety(false);
+        const idx = self.op_ptr;
+        self.op_ptr = idx + 1;
+        self.op_stack[idx] = encodeOperand(T, value);
+    }
 
-        self.op_stack[self.op_ptr - 1] = switch (T) {
+    pub fn popOperand(self: *VirtualMachine, comptime T: type) T {
+        @setRuntimeSafety(false);
+        const idx = self.op_ptr - 1;
+        self.op_ptr = idx;
+        return decodeOperand(T, self.op_stack[idx]);
+    }
+
+    pub fn popAnyOperand(self: *VirtualMachine) u64 {
+        @setRuntimeSafety(false);
+        const idx = self.op_ptr - 1;
+        self.op_ptr = idx;
+        return self.op_stack[idx];
+    }
+
+    fn peekOperand(self: *VirtualMachine) u64 {
+        @setRuntimeSafety(false);
+        return self.op_stack[self.op_ptr - 1];
+    }
+
+    fn peekNthOperand(self: *VirtualMachine, index: u32) u64 {
+        @setRuntimeSafety(false);
+        return self.op_stack[self.op_ptr - index - 1];
+    }
+
+    inline fn encodeOperand(comptime T: type, value: T) u64 {
+        return switch (T) {
             i32 => @as(u32, @bitCast(value)),
             i64 => @as(u64, @bitCast(value)),
             f32 => @as(u32, @bitCast(value)),
@@ -2556,10 +2578,7 @@ pub const VirtualMachine = struct {
         };
     }
 
-    pub fn popOperand(self: *VirtualMachine, comptime T: type) T {
-        defer self.op_ptr -= 1;
-
-        const value = self.op_stack[self.op_ptr - 1];
+    inline fn decodeOperand(comptime T: type, value: u64) T {
         return switch (T) {
             i32 => @as(i32, @bitCast(@as(u32, @truncate(value)))),
             i64 => @as(i64, @bitCast(value)),
@@ -2569,20 +2588,6 @@ pub const VirtualMachine = struct {
             u64 => value,
             else => |t| @compileError("Unsupported operand type: " ++ @typeName(t)),
         };
-    }
-
-    pub fn popAnyOperand(self: *VirtualMachine) u64 {
-        defer self.op_ptr -= 1;
-
-        return self.op_stack[self.op_ptr - 1];
-    }
-
-    fn peekOperand(self: *VirtualMachine) u64 {
-        return self.op_stack[self.op_ptr - 1];
-    }
-
-    fn peekNthOperand(self: *VirtualMachine, index: u32) u64 {
-        return self.op_stack[self.op_ptr - index - 1];
     }
 
     // TODO: if the code is validated, do we need to know the params count
